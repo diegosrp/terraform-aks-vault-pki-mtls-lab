@@ -1,0 +1,29 @@
+# Terraform working directories, state, plans, and crash reports can contain local or sensitive data.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate.lock.info
+terraform.tfstate.d/
+*.tfplan
+*.tfplan.*
+*.plan
+*.tfvars
+*.tfvars.json
+*outputs.json
+crash.log
+crash.*.log
+vault-ui-ca.pem
+workloads/.terraform/
+workloads/*.tfstate
+workloads/*.tfstate.*
+workloads/*.tfplan
+workloads/*.tfvars
+workloads/*.tfvars.json
+
+# Python bytecode and local virtual environments are generated on the developer machine.
+__pycache__/
+.venv/
+*.py[cod]
+
+# Azure deployment metadata can contain environment-specific data.
+.azure/

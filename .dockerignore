@@ -1,0 +1,19 @@
+# Exclude Git metadata and local Terraform state, providers, and plans from the image build context.
+.git
+.azure/
+.terraform
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+*.lock.hcl
+
+# Keep tests, infrastructure, and operator tooling out of the build context; Dockerfile copies only app assets.
+tests/
+workloads/
+infra/
+deploy.sh
+destroy.sh
+scripts/
+README.md

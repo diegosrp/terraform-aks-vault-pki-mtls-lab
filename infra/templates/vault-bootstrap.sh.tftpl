@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+umask 077
+
+# Write the Vault API certificate chain and key with ownership and permissions for the service.
+install_tls_material() {
+  cat > /etc/vault.d/tls.crt <<'VAULT_CERT'
+${tls_cert}
+VAULT_CERT
+  cat > /etc/vault.d/tls.key <<'VAULT_KEY'
+${tls_key}
+VAULT_KEY
+  cat > /etc/vault.d/ca.crt <<'VAULT_CA'
+${tls_ca}
+VAULT_CA
+  chown vault:vault /etc/vault.d/tls.crt /etc/vault.d/tls.key
+  chmod 0640 /etc/vault.d/tls.crt /etc/vault.d/tls.key
+  chown root:vault /etc/vault.d/ca.crt
+  chmod 0644 /etc/vault.d/ca.crt
+}
+
+# Start Vault before either bootstrapping it or completing an interrupted token cleanup.
+install -d -o vault -g vault -m 0750 /opt/vault/data
+install_tls_material
+systemctl restart vault
+
+export VAULT_ADDR="${vault_address}"
+export VAULT_CACERT=/etc/vault.d/ca.crt
+
+# Repair older runs that marked bootstrap complete before removing the initialization file.
+if [ -f /var/lib/vault-demo-bootstrap-complete ] && [ -f /var/lib/vault-init.json ]; then
+  mv /var/lib/vault-demo-bootstrap-complete /var/lib/vault-demo-bootstrap-cleanup-pending
+fi
+if [ -f /var/lib/vault-demo-bootstrap-complete ]; then
+  exit 0
+fi
+
+for attempt in $(seq 1 60); do
+  if curl --silent --output /dev/null --cacert "$VAULT_CACERT" \
+    "${vault_address}/v1/sys/health"; then
+    break
+  fi
+  sleep 10
+done
+curl --silent --output /dev/null --cacert "$VAULT_CACERT" \
+  "${vault_address}/v1/sys/health"
+
+# A pending marker makes cleanup retryable after a crash, including after token revocation.
+finish_bootstrap() {
+  local init_file="$1" pending_file="$2" complete_file="$3" status
+  if [ -e "$init_file" ]; then
+    if [ ! -s "$init_file" ]; then
+      echo "Vault initialization file is empty; refusing to complete bootstrap." >&2
+      return 1
+    fi
+    export VAULT_TOKEN
+    VAULT_TOKEN="$(jq -er '.root_token | select(type == "string" and length > 0)' "$init_file")"
+    status="$(curl --silent --show-error --connect-timeout 5 --max-time 15 \
+      --output /dev/null --write-out '%%{http_code}' --cacert "$VAULT_CACERT" \
+      --header @- "$VAULT_ADDR/v1/auth/token/lookup-self" <<< "X-Vault-Token: $VAULT_TOKEN")"
+    case "$status" in
+      200) vault token revoke -self >/dev/null ;;
+      403) echo "Bootstrap token is already invalid; removing initialization material." >&2 ;;
+      *) echo "Could not verify bootstrap token: HTTP $status." >&2; return 1 ;;
+    esac
+    unset VAULT_TOKEN
+    rm -f "$init_file"
+  fi
+  mv "$pending_file" "$complete_file"
+}
+
+if [ -f /var/lib/vault-demo-bootstrap-cleanup-pending ]; then
+  finish_bootstrap /var/lib/vault-init.json /var/lib/vault-demo-bootstrap-cleanup-pending \
+    /var/lib/vault-demo-bootstrap-complete
+  exit 0
+fi
+
+# Inspect initialization state; only initialize a brand-new Vault instance.
+# Vault returns exit code 2 when uninitialized while still providing JSON status.
+VAULT_STATUS="$(vault status -format=json 2>/dev/null || true)"
+if ! printf '%s\n' "$VAULT_STATUS" | jq -e '.initialized | type == "boolean"' >/dev/null; then
+  echo "Could not determine Vault initialization status." >&2
+  exit 1
+fi
+
+# Use the transient bootstrap root token to configure JWT authentication and the workload PKI.
+if printf '%s\n' "$VAULT_STATUS" | jq -e '.initialized == false' >/dev/null; then
+  vault operator init -format=json -recovery-shares=1 -recovery-threshold=1 > /var/lib/vault-init.json
+  chmod 0600 /var/lib/vault-init.json
+fi
+
+if [ ! -s /var/lib/vault-init.json ]; then
+  echo "Vault is initialized but its bootstrap token file is unavailable." >&2
+  exit 1
+fi
+
+export VAULT_TOKEN
+VAULT_TOKEN="$(jq -r '.root_token' /var/lib/vault-init.json)"
+vault auth enable jwt >/dev/null 2>&1 || true
+vault write auth/jwt/config \
+  oidc_discovery_url="${oidc_issuer}" \
+  bound_issuer="${oidc_issuer}" >/dev/null
+
+# Create a workload CA and narrowly scoped leaf-certificate roles for frontend and backend.
+vault secrets enable -path=pki pki >/dev/null 2>&1 || true
+vault secrets tune -max-lease-ttl=87600h pki >/dev/null
+vault read -field=certificate pki/cert/ca >/dev/null 2>&1 || \
+  vault write -field=certificate pki/root/generate/internal \
+    common_name="Vault AKS mTLS Demo Root" ttl=87600h >/dev/null
+vault write pki/config/urls \
+  issuing_certificates="${vault_address}/v1/pki/ca" \
+  crl_distribution_points="${vault_address}/v1/pki/crl" >/dev/null
+
+# Permit each Kubernetes identity to issue certificates only from its matching PKI role.
+vault write pki/roles/frontend \
+  allowed_domains="frontend.vault-mtls-demo.svc.cluster.local" \
+  allow_bare_domains=true allow_subdomains=false allow_localhost=false \
+  allow_ip_sans=false allow_wildcard_certificates=false \
+  client_flag=true server_flag=false key_type=ec key_bits=256 max_ttl=1h >/dev/null
+vault write pki/roles/backend \
+  allowed_domains="backend.vault-mtls-demo.svc.cluster.local" \
+  allow_bare_domains=true allow_subdomains=false allow_localhost=false \
+  allow_ip_sans=false allow_wildcard_certificates=false \
+  client_flag=false server_flag=true key_type=ec key_bits=256 max_ttl=1h >/dev/null
+
+vault policy write frontend - <<'POLICY'
+path "pki/issue/frontend" {
+  capabilities = ["update"]
+}
+POLICY
+vault policy write backend - <<'POLICY'
+path "pki/issue/backend" {
+  capabilities = ["update"]
+}
+POLICY
+
+vault policy write pki-viewer - <<'POLICY'
+path "sys/mounts" {
+  capabilities = ["read"]
+}
+path "pki/certs" {
+  capabilities = ["list"]
+}
+path "pki/cert/*" {
+  capabilities = ["read"]
+}
+path "pki/roles" {
+  capabilities = ["list"]
+}
+path "pki/roles/*" {
+  capabilities = ["read"]
+}
+path "pki/issuers" {
+  capabilities = ["list"]
+}
+path "pki/issuer/*" {
+  capabilities = ["read"]
+}
+path "pki/config/*" {
+  capabilities = ["read"]
+}
+POLICY
+
+vault write auth/jwt/role/frontend - <<'ROLE'
+{
+  "role_type": "jwt",
+  "user_claim": "sub",
+  "bound_subject": "system:serviceaccount:vault-mtls-demo:frontend",
+  "bound_audiences": ["vault"],
+  "policies": ["frontend"],
+  "token_ttl": 300,
+  "token_max_ttl": 600
+}
+ROLE
+vault write auth/jwt/role/backend - <<'ROLE'
+{
+  "role_type": "jwt",
+  "user_claim": "sub",
+  "bound_subject": "system:serviceaccount:vault-mtls-demo:backend",
+  "bound_audiences": ["vault"],
+  "policies": ["backend"],
+  "token_ttl": 300,
+  "token_max_ttl": 600
+}
+ROLE
+
+vault write auth/jwt/role/pki-viewer - <<'ROLE'
+{
+  "role_type": "jwt",
+  "user_claim": "sub",
+  "bound_subject": "system:serviceaccount:vault-mtls-demo:vault-ui",
+  "bound_audiences": ["vault"],
+  "policies": ["pki-viewer"],
+  "token_ttl": 300,
+  "token_max_ttl": 300
+}
+ROLE
+
+# Enable local audit logging before transitioning to retryable root-token cleanup.
+install -d -o vault -g vault -m 0750 /var/log/vault
+vault audit enable file file_path=/var/log/vault/audit.log >/dev/null 2>&1 || \
+  vault audit list -format=json | grep -q '"file/"'
+chown vault:vault /var/log/vault/audit.log
+chmod 0600 /var/log/vault/audit.log
+touch /var/lib/vault-demo-bootstrap-cleanup-pending
+chmod 0600 /var/lib/vault-demo-bootstrap-cleanup-pending
+unset VAULT_TOKEN
+finish_bootstrap /var/lib/vault-init.json /var/lib/vault-demo-bootstrap-cleanup-pending \
+  /var/lib/vault-demo-bootstrap-complete

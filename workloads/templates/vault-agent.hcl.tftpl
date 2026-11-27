@@ -1,0 +1,41 @@
+# Trust the private CA for the Vault API; it is separate from the workload PKI CA.
+vault {
+  address = "${vault_address}"
+  ca_cert = "/etc/vault-ca/ca.pem"
+}
+
+auto_auth {
+  method "jwt" {
+    mount_path = "auth/jwt"
+
+    config = {
+      role                      = "${role}"
+      path                      = "/var/run/secrets/tokens/vault-jwt"
+      # Keep the projected JWT file so the agent can read the rotated token on later logins.
+      remove_jwt_after_reading  = false
+    }
+  }
+
+  # Store the Vault token in an agent-only memory volume; the app does not need it.
+  sink "file" {
+    config = {
+      path = "/vault/token/token"
+      mode = 0600
+    }
+  }
+}
+
+# Request the workload's certificate and render it into the shared memory volume.
+# The app mounts that volume read-only and reloads the files for new connections.
+template {
+  destination          = "/vault/certs/.rendered"
+  error_on_missing_key = true
+
+  contents = <<-EOT
+    {{- with secret "pki/issue/${role}" "common_name=${common_name}" "ttl=1h" -}}
+    {{ .Data.certificate | writeToFile "/vault/certs/tls.crt" "10001" "10001" "0644" }}
+    {{ .Data.private_key | writeToFile "/vault/certs/tls.key" "10001" "10001" "0640" }}
+    {{ .Data.issuing_ca | writeToFile "/vault/certs/ca.crt" "10001" "10001" "0644" }}
+    {{- end -}}
+  EOT
+}
